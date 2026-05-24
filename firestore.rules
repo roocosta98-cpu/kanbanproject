@@ -1,0 +1,156 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function existsUser(email) {
+      return exists(/databases/$(database)/documents/invited_users/$(email));
+    }
+
+    // Helper crash-proof para obter cargo do usuário
+    function getUserRole(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid)) ? 
+        get(/databases/$(database)/documents/users/$(uid)).data.role : 'none';
+    }
+
+    // Helper crash-proof para obter organização do usuário
+    function getUserOrg(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid)) ? 
+        get(/databases/$(database)/documents/users/$(uid)).data.organizationId : null;
+    }
+
+    // Identifica se o usuário é Administrador Global (Super Admin)
+    function isSuperAdmin() {
+      return isAuthenticated() && (
+        (request.auth.token.email != null && request.auth.token.email.lower() == 'roocosta98@gmail.com') ||
+        getUserRole(request.auth.uid) == 'super_admin' || 
+        getUserRole(request.auth.uid) == 'admin'
+      );
+    }
+
+    // Identifica se o usuário é Administrador de uma Organização específica
+    function isOrgAdmin(orgId) {
+      return isAuthenticated() && 
+        getUserRole(request.auth.uid) == 'org_admin' && 
+        getUserOrg(request.auth.uid) == orgId;
+    }
+
+    // Regras para a Coleção de Organizações
+    match /organizations/{orgId} {
+      allow read: if isAuthenticated();
+      allow write: if isSuperAdmin();
+    }
+
+    // Regras para a Coleção de Whitelist (Convidados)
+    match /invited_users/{email} {
+      allow get: if true;
+      allow list: if isAuthenticated();
+      allow write: if isSuperAdmin() || (
+        isAuthenticated() && 
+        getUserRole(request.auth.uid) == 'org_admin' &&
+        (request.resource == null || request.resource.data.organizationId == getUserOrg(request.auth.uid))
+      );
+    }
+
+    // Regras para perfis de Usuários
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && request.auth.uid == userId;
+      allow update: if isAuthenticated() && (request.auth.uid == userId || isSuperAdmin());
+      allow delete: if isSuperAdmin();
+    }
+
+    // Helper crash-proof para obter o cargo de um membro no projeto
+    function getMemberRole(projectId, email) {
+      return exists(/databases/$(database)/documents/projects/$(projectId)/members/$(email)) ? 
+        get(/databases/$(database)/documents/projects/$(projectId)/members/$(email)).data.role : 'none';
+    }
+
+    // Regras de Projetos Colaborativos SaaS
+    match /projects/{projectId} {
+      // Leitura permitida se for Super Admin, Admin da Org do projeto, ou se o e-mail estiver no array de membros
+      allow read: if isAuthenticated() && request.auth.token.email != null && (
+        isSuperAdmin() || 
+        (resource.data.organizationId != null && isOrgAdmin(resource.data.organizationId)) ||
+        request.auth.token.email.lower() in resource.data.memberEmails
+      );
+      
+      // Criação permitida se o e-mail logado for definido como dono
+      allow create: if isAuthenticated() && request.auth.token.email != null && 
+        request.auth.token.email.lower() == request.resource.data.ownerEmail;
+      
+      // Alterações e exclusão de projeto permitidas ao Dono, Super Admin ou Admin da Org
+      allow update, delete: if isSuperAdmin() || 
+        (resource.data.organizationId != null && isOrgAdmin(resource.data.organizationId)) ||
+        (isAuthenticated() && request.auth.token.email != null && resource.data.ownerEmail == request.auth.token.email.lower());
+
+      // Regras de Membros da subcoleção
+      match /members/{memberEmail} {
+        allow read: if isAuthenticated() && (
+          isSuperAdmin() || 
+          (get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId != null && isOrgAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId)) ||
+          (request.auth.token.email != null && (
+            request.auth.token.email.lower() in get(/databases/$(database)/documents/projects/$(projectId)).data.memberEmails ||
+            get(/databases/$(database)/documents/projects/$(projectId)).data.ownerEmail == request.auth.token.email.lower()
+          ))
+        );
+        allow create: if isAuthenticated() && (
+          isSuperAdmin() || 
+          !exists(/databases/$(database)/documents/projects/$(projectId)) ||
+          request.auth.token.email.lower() == memberEmail ||
+          (exists(/databases/$(database)/documents/projects/$(projectId)) && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerEmail == request.auth.token.email.lower()) ||
+          (exists(/databases/$(database)/documents/projects/$(projectId)) && get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId != null && isOrgAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId))
+        );
+        allow update, delete: if isSuperAdmin() || 
+          (get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId != null && isOrgAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId)) ||
+          (isAuthenticated() && request.auth.token.email != null && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerEmail == request.auth.token.email.lower());
+      }
+ 
+      // Regras para Colunas do Projeto
+      match /columns/{colId} {
+        allow read: if isAuthenticated() && (
+          isSuperAdmin() || 
+          (get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId != null && isOrgAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId)) ||
+          (request.auth.token.email != null && (
+            request.auth.token.email.lower() in get(/databases/$(database)/documents/projects/$(projectId)).data.memberEmails ||
+            get(/databases/$(database)/documents/projects/$(projectId)).data.ownerEmail == request.auth.token.email.lower()
+          ))
+        );
+        allow create: if isAuthenticated() && (
+          isSuperAdmin() || 
+          !exists(/databases/$(database)/documents/projects/$(projectId)) ||
+          (exists(/databases/$(database)/documents/projects/$(projectId)) && getMemberRole(projectId, request.auth.token.email.lower()) in ['owner', 'editor']) ||
+          (exists(/databases/$(database)/documents/projects/$(projectId)) && get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId != null && isOrgAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId))
+        );
+        allow update, delete: if isSuperAdmin() || 
+          (get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId != null && isOrgAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId)) ||
+          (isAuthenticated() && request.auth.token.email != null && getMemberRole(projectId, request.auth.token.email.lower()) in ['owner', 'editor']);
+      }
+ 
+      // Regras para Cards do Projeto
+      match /cards/{cardId} {
+        allow read: if isAuthenticated() && (
+          isSuperAdmin() || 
+          (get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId != null && isOrgAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId)) ||
+          (request.auth.token.email != null && (
+            request.auth.token.email.lower() in get(/databases/$(database)/documents/projects/$(projectId)).data.memberEmails ||
+            get(/databases/$(database)/documents/projects/$(projectId)).data.ownerEmail == request.auth.token.email.lower()
+          ))
+        );
+        allow write: if isSuperAdmin() || 
+          (get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId != null && isOrgAdmin(get(/databases/$(database)/documents/projects/$(projectId)).data.organizationId)) ||
+          (isAuthenticated() && request.auth.token.email != null && getMemberRole(projectId, request.auth.token.email.lower()) in ['owner', 'editor']);
+      }
+    }
+
+    // Regras para Notificações SaaS em tempo real
+    match /notifications/{notificationId} {
+      allow read, update, delete: if isAuthenticated() && request.auth.token.email != null && 
+        resource.data.recipientEmail == request.auth.token.email.lower();
+      allow create: if isAuthenticated();
+    }
+  }
+}
